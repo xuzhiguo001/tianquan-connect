@@ -1,0 +1,35 @@
+name: tianquan_connect
+description: 天泉连接 — 跨平台双节点智能分流客户端 (Windows & Android)
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  mobile_scanner: ^6.0.2
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  shared_preferences: ^2.3.3
+  tray_manager: ^0.3.0
+  web_socket_channel: ^3.0.1
+  window_manager: ^0.4.3
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/app_icon.png
+    - assets/icon/app_icon.ico
+    - assets/icon/tray_connected.ico
+    - assets/icon/tray_disconnected.ico
+    - assets/rules/geosite-cn.srs
+    - assets/rules/geoip-cn.srs

@@ -1,0 +1,271 @@
+name: 天泉连接云端双端打包 (Windows & Android)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      sing_box_version:
+        description: '官方 SagerNet/sing-box 核心版本号（不含 v 前缀）'
+        required: false
+        default: '1.14.9'
+
+permissions:
+  contents: write
+
+env:
+  SING_BOX_VERSION: ${{ inputs.sing_box_version || '1.14.9' }}
+  GOMOBILE_VERSION: 'v0.1.13'
+
+jobs:
+  # ============================================================================
+  # 任务 1：编译 Windows 桌面端（免安装便携版 .zip + 安装包 Setup.exe）
+  # ============================================================================
+  build-windows:
+    name: Build Windows (TianQuanConnect.exe)
+    runs-on: windows-latest
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+
+      - name: 配置 Flutter 环境
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: 下载官方 sing-box Windows amd64 核心
+        shell: pwsh
+        run: |
+          $ver = $env:SING_BOX_VERSION
+          $zipName = "sing-box-$ver-windows-amd64.zip"
+          $url = "https://github.com/SagerNet/sing-box/releases/download/v$ver/$zipName"
+          New-Item -ItemType Directory -Force -Path "build_deps" | Out-Null
+          curl.exe -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 -o "build_deps\$zipName" $url
+          Expand-Archive -Path "build_deps\$zipName" -DestinationPath "build_deps\extracted" -Force
+          $bin = Get-ChildItem -Path "build_deps\extracted" -Recurse -Filter "sing-box.exe" | Select-Object -First 1
+          if (-not $bin) { throw "未在压缩包中找到 sing-box.exe" }
+          Copy-Item -Path $bin.FullName -Destination "build_deps\sing-box.exe" -Force
+          & "build_deps\sing-box.exe" version
+
+      - name: 拉取官方最新离线分流规则集 (.srs)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "assets\rules" | Out-Null
+          curl.exe -fsSL --connect-timeout 10 --max-time 30 --retry 3 `
+            -o "assets\rules\geosite-cn.srs" `
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+          curl.exe -fsSL --connect-timeout 10 --max-time 30 --retry 3 `
+            -o "assets\rules\geoip-cn.srs" `
+            "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"
+          Get-Item "assets\rules\*.srs" | Select-Object Name, Length
+
+      - name: 安装依赖、静态检查与 sing-box v1.14+ 真实配置校验
+        shell: pwsh
+        env:
+          TIANQUAN_SING_BOX_BIN: ${{ github.workspace }}\build_deps\sing-box.exe
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: 编译 Windows Release (TianQuanConnect.exe)
+        shell: pwsh
+        run: |
+          flutter build windows --release
+          $releaseDir = "build\windows\x64\runner\Release"
+          if (-not (Test-Path "$releaseDir\TianQuanConnect.exe")) {
+            throw "未生成 TianQuanConnect.exe，请检查 windows/CMakeLists.txt"
+          }
+          Copy-Item -Path "build_deps\sing-box.exe" -Destination "$releaseDir\sing-box.exe" -Force
+
+      - name: 打包免安装便携版 (.zip) 与安装程序 (Setup.exe)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $releaseDir = "build\windows\x64\runner\Release"
+
+          # 1. 免安装便携版 ZIP
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath "dist\天泉连接-Windows-Portable.zip" -Force
+
+          # 2. Inno Setup 安装程序
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (Test-Path $iscc) {
+            & $iscc "windows\installer\tianquan_setup.iss"
+            Copy-Item -Path "windows\installer\Output\TianQuan-Connect-Setup.exe" `
+              -Destination "dist\TianQuan-Connect-Setup.exe" -Force
+          } else {
+            Write-Warning "当前 Runner 未检测到 Inno Setup，跳过 Setup.exe 编译"
+          }
+          Get-ChildItem "dist"
+
+      - name: 上传 Windows 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: tianquan-connect-windows
+          path: dist/*
+          if-no-files-found: error
+
+  # ============================================================================
+  # 任务 2：编译 Android 手机端（内嵌官方源码编译的 libbox.aar，产出 arm64-v8a APK）
+  # ============================================================================
+  build-android:
+    name: Build Android (arm64-v8a APK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+
+      - name: 配置 JDK 17 (sing-box build_libbox 强制要求 OpenJDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 配置 Flutter 环境
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: 配置 Go 1.26 (匹配 sing-box v1.14.9 go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: false
+
+      - name: 拉取官方最新离线分流规则集 (.srs)
+        run: |
+          mkdir -p assets/rules
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 \
+            -o assets/rules/geosite-cn.srs \
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 \
+            -o assets/rules/geoip-cn.srs \
+            "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"
+          ls -lh assets/rules/*.srs
+
+      - name: 缓存已编译的 libbox.aar
+        id: cache-libbox
+        uses: actions/cache@v4
+        with:
+          path: android/app/libs/libbox.aar
+          key: libbox-aar-${{ env.SING_BOX_VERSION }}-arm64-${{ env.GOMOBILE_VERSION }}
+
+      - name: 编译 sing-box v1.14.9 libbox.aar (arm64)
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+              export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+            else
+              NDK_DIR="$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+              export ANDROID_NDK_HOME="${NDK_DIR}"
+            fi
+          fi
+          echo "Using ANDROID_HOME=${ANDROID_HOME}"
+          echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
+
+          git clone --depth 1 --branch "v${SING_BOX_VERSION}" \
+            https://github.com/SagerNet/sing-box.git /tmp/sing-box
+
+          go install -v "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
+          go install -v "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          gomobile init
+
+          cd /tmp/sing-box
+          go run ./cmd/internal/build_libbox -target android -platform android/arm64
+
+          mkdir -p "${GITHUB_WORKSPACE}/android/app/libs"
+          cp /tmp/sing-box/libbox.aar "${GITHUB_WORKSPACE}/android/app/libs/libbox.aar"
+          ls -lh "${GITHUB_WORKSPACE}/android/app/libs/libbox.aar"
+
+      - name: 准备 Gradle Wrapper 与 Release 签名密钥
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          FLUTTER_SDK="$(dirname "$(dirname "$(which flutter)")")"
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "${ANDROID_HOME:-$ANDROID_SDK_ROOT}" "${FLUTTER_SDK}" > android/local.properties
+
+          if [ ! -f android/gradlew ]; then
+            (cd android && gradle wrapper --gradle-version 8.10.2)
+          fi
+          chmod +x android/gradlew
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > android/app/release-keystore.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release-keystore.jks\n' \
+              "${ANDROID_STORE_PASSWORD}" "${ANDROID_KEY_PASSWORD}" "${ANDROID_KEY_ALIAS}" > android/key.properties
+          else
+            # 未配置 Secrets 时自动生成临时 Release 密钥，保证云端产出直接可装 APK
+            keytool -genkey -v -keystore android/app/release-keystore.jks \
+              -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 3650 \
+              -alias tianquan -storepass tianquan2026 -keypass tianquan2026 \
+              -dname "CN=TianQuan Connect, OU=Network, O=TianQuan, L=Beijing, C=CN"
+            printf 'storePassword=tianquan2026\nkeyPassword=tianquan2026\nkeyAlias=tianquan\nstoreFile=release-keystore.jks\n' > android/key.properties
+          fi
+
+      - name: 安装依赖、静态检查并编译 Android arm64-v8a Release APK
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build apk --release --split-per-abi --target-platform android-arm64
+
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+            "dist/天泉连接-Android-arm64-v8a.apk"
+          ls -lh dist/
+
+      - name: 上传 Android 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: tianquan-connect-android
+          path: dist/*
+          if-no-files-found: error
+
+  # ============================================================================
+  # 任务 3：推送 v* 标签时自动发布至 GitHub Releases
+  # ============================================================================
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载双端构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 生成 SHA256 校验清单
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "天泉连接 ${{ github.ref_name }}"
+          body: |
+            ## 天泉连接 (${{ github.ref_name }})
+            - **底层核心**：官方 `sing-box v${{ env.SING_BOX_VERSION }}`（VLESS + Reality + XTLS-Vision）
+            - **Windows 桌面端**：提供免安装便携版（`天泉连接-Windows-Portable.zip`）与安装程序（`TianQuan-Connect-Setup.exe`），默认系统代理模式免 UAC 弹窗，按需支持 TUN 虚拟网卡。
+            - **Android 手机端**：提供主流 64 位安装包（`天泉连接-Android-arm64-v8a.apk`），默认 `MTU=1360` 弱网优化，支持扫码导入与分应用绕过。
+          files: release-assets/*
