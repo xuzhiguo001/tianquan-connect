@@ -135,11 +135,17 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: 配置 Go 1.26 (匹配 sing-box v1.14.9 go.mod)
+      - name: 配置 Go 1.26 (匹配 sing-box v1.14.9 官方构建链)
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.0'
+          go-version: '1.26.11'
           cache: false
+
+      - name: 配置官方 Android NDK r28 (匹配 sing-box v1.14.9 要求)
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
 
       - name: 拉取官方最新离线分流规则集 (.srs)
         run: |
@@ -157,21 +163,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: android/app/libs/libbox.aar
-          key: libbox-aar-${{ env.SING_BOX_VERSION }}-arm64-${{ env.GOMOBILE_VERSION }}
+          key: libbox-aar-${{ env.SING_BOX_VERSION }}-arm64-${{ env.GOMOBILE_VERSION }}-r28-v2
 
       - name: 编译 sing-box v1.14.9 libbox.aar (arm64)
         if: steps.cache-libbox.outputs.cache-hit != 'true'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
-            if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
-              export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
-            else
-              NDK_DIR="$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
-              export ANDROID_NDK_HOME="${NDK_DIR}"
-            fi
-          fi
           echo "Using ANDROID_HOME=${ANDROID_HOME}"
           echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
 
@@ -181,14 +181,32 @@ jobs:
           go install -v "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
           go install -v "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
           export PATH="$(go env GOPATH)/bin:${PATH}"
-          gomobile init
 
           cd /tmp/sing-box
-          go run ./cmd/internal/build_libbox -target android -platform android/arm64
+          # 采用官方无 Cronet C++ 依赖的纯净标签集（保留 VLESS/Reality/uTLS/gVisor/QUIC/Clash API 全部能力）
+          BUILD_TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_usbip,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0,with_tailscale,ts_omit_logtail,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird"
+          LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=${SING_BOX_VERSION} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="
+
+          gomobile bind -v \
+            -o libbox.aar \
+            -target android/arm64 \
+            -androidapi 24 \
+            -javapkg=io.nekohasekai \
+            -libname=box \
+            -trimpath \
+            -buildvcs=false \
+            -ldflags "${LDFLAGS}" \
+            -tags "${BUILD_TAGS}" \
+            ./experimental/libbox
 
           mkdir -p "${GITHUB_WORKSPACE}/android/app/libs"
           cp /tmp/sing-box/libbox.aar "${GITHUB_WORKSPACE}/android/app/libs/libbox.aar"
           ls -lh "${GITHUB_WORKSPACE}/android/app/libs/libbox.aar"
+
+      - name: 配置 Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
 
       - name: 准备 Gradle Wrapper 与 Release 签名密钥
         env:

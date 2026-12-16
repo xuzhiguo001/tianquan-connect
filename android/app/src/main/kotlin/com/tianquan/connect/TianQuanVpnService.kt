@@ -100,7 +100,7 @@ class TianQuanVpnService : VpnService(), CommandServerHandler {
                 workingPath = workDir.absolutePath
                 tempPath = tempDir.absolutePath
                 fixAndroidStack = true
-                logMaxLines = 300
+                logMaxLines = 300L
                 debug = false
                 crashReportSource = "android"
             }
