@@ -60,11 +60,22 @@ class MainActivity : FlutterActivity() {
                 requestPermissionAndStartVpn(configJson, workingDir, result)
             }
             "stopVpn" -> {
+                if (!VpnEventBus.isVpnRunning.get()) {
+                    result.success(true)
+                    return
+                }
+                val latch = VpnEventBus.prepareStopLatch()
                 val stopIntent = Intent(this, TianQuanVpnService::class.java).apply {
                     action = TianQuanVpnService.ACTION_STOP
                 }
                 startService(stopIntent)
-                result.success(true)
+                // 在后台线程等待内核真正关闭并释放资源后再回调 Flutter，避免重连竞态
+                Thread {
+                    VpnEventBus.awaitStop(latch, 4000L)
+                    runOnUiThread {
+                        result.success(true)
+                    }
+                }.start()
             }
             "isVpnRunning" -> {
                 result.success(VpnEventBus.isVpnRunning.get())

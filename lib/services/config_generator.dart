@@ -98,10 +98,6 @@ class ConfigGenerator {
         geoipCnPath: geoipCnPath,
       ),
       'experimental': <String, dynamic>{
-        'cache_file': <String, dynamic>{
-          'enabled': true,
-          'path': cacheFilePath,
-        },
         'clash_api': <String, dynamic>{
           'external_controller': '127.0.0.1:$clashApiPort',
           'secret': secret,

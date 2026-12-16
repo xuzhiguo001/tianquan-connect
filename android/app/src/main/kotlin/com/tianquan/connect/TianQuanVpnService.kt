@@ -25,9 +25,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 「天泉连接」Android 原生 VPN 前台服务，桥接 sing-box v1.14.9 libbox 核心
@@ -48,6 +51,11 @@ class TianQuanVpnService : VpnService(), CommandServerHandler {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // 严格串行化所有启动/停止操作，彻底杜绝并发启停导致的端口或文件锁竞争
+    private val coreMutex = Mutex()
+    private val sessionGen = AtomicLong(0L)
+
     private lateinit var platformInterface: AndroidPlatformInterface
 
     @Volatile
@@ -65,7 +73,8 @@ class TianQuanVpnService : VpnService(), CommandServerHandler {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopVpnInternal()
+                val targetGen = sessionGen.incrementAndGet()
+                stopVpnInternal(targetGen)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -79,9 +88,10 @@ class TianQuanVpnService : VpnService(), CommandServerHandler {
                     return START_NOT_STICKY
                 }
 
+                val targetGen = sessionGen.incrementAndGet()
                 startForegroundWithNotification("正在建立天泉加密隧道...")
                 serviceScope.launch {
-                    startCore(configJson, workingDir)
+                    startCore(configJson, workingDir, targetGen)
                 }
                 return START_STICKY
             }
@@ -108,32 +118,48 @@ class TianQuanVpnService : VpnService(), CommandServerHandler {
         }
     }
 
-    private fun startCore(configJson: String, workingDir: String) {
-        try {
-            stopCoreOnly()
-            ensureLibboxSetup(workingDir)
-
-            VpnEventBus.emitLog("正在初始化 sing-box v1.14.9 Android 核心...")
-            val server = Libbox.newCommandServer(this, platformInterface)
-            server.start()
-            commandServer = server
-
-            val overrideOptions = OverrideOptions().apply {
-                autoRedirect = false
+    private suspend fun startCore(configJson: String, workingDir: String, targetGen: Long) {
+        coreMutex.withLock {
+            // 若排队期间已有更新的启停指令到来，直接放弃过期的启动请求
+            if (sessionGen.get() != targetGen) {
+                return
             }
-            server.startOrReloadService(configJson, overrideOptions)
+            try {
+                stopCoreOnly()
+                ensureLibboxSetup(workingDir)
 
-            updateNotification("天泉加密保护中")
-            VpnEventBus.emitLog("天泉连接 Android VPN 隧道已建立")
-            VpnEventBus.emitStatus("connected")
-        } catch (e: Exception) {
-            Log.e(TAG, "startCore failed", e)
-            val errMsg = e.message ?: "启动 Android 核心失败"
-            VpnEventBus.emitLog("Android 核心启动失败：$errMsg")
-            stopCoreOnly()
-            VpnEventBus.emitStatus("error", errMsg)
-            stopForegroundCompat()
-            stopSelf()
+                // 清理历史残留的 cache.db，避免旧版本升级后遗留锁文件
+                runCatching { File(workingDir, "cache.db").delete() }
+
+                VpnEventBus.emitLog("正在初始化 sing-box v1.14.9 Android 核心...")
+                val server = Libbox.newCommandServer(this, platformInterface)
+                server.start()
+                commandServer = server
+
+                val overrideOptions = OverrideOptions().apply {
+                    autoRedirect = false
+                }
+                server.startOrReloadService(configJson, overrideOptions)
+
+                if (sessionGen.get() != targetGen) {
+                    stopCoreOnly()
+                    return
+                }
+
+                updateNotification("天泉加密保护中")
+                VpnEventBus.emitLog("天泉连接 Android VPN 隧道已建立")
+                VpnEventBus.emitStatus("connected")
+            } catch (e: Exception) {
+                Log.e(TAG, "startCore failed", e)
+                val errMsg = e.message ?: "启动 Android 核心失败"
+                VpnEventBus.emitLog("Android 核心启动失败：$errMsg")
+                stopCoreOnly()
+                if (sessionGen.get() == targetGen) {
+                    VpnEventBus.emitStatus("error", errMsg)
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
         }
     }
 
@@ -268,23 +294,30 @@ class TianQuanVpnService : VpnService(), CommandServerHandler {
         }
     }
 
-    private fun stopVpnInternal() {
+    private fun stopVpnInternal(targetGen: Long) {
         serviceScope.launch {
-            VpnEventBus.emitLog("正在停止天泉连接 Android VPN 服务...")
-            stopCoreOnly()
-            VpnEventBus.emitStatus("disconnected")
-            stopForegroundCompat()
-            stopSelf()
+            coreMutex.withLock {
+                VpnEventBus.emitLog("正在停止天泉连接 Android VPN 服务...")
+                stopCoreOnly()
+                VpnEventBus.emitStatus("disconnected")
+                // 仅当期间没有新启动请求到来时才关闭前台服务
+                if (sessionGen.get() == targetGen) {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
         }
     }
 
     override fun onRevoke() {
         VpnEventBus.emitLog("系统撤销了 VPN 权限，已自动安全断开")
-        stopVpnInternal()
+        val targetGen = sessionGen.incrementAndGet()
+        stopVpnInternal(targetGen)
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        sessionGen.incrementAndGet()
         stopCoreOnly()
         VpnEventBus.emitStatus("disconnected")
         serviceScope.cancel()
@@ -294,7 +327,8 @@ class TianQuanVpnService : VpnService(), CommandServerHandler {
     // --- CommandServerHandler 接口实现（严格对齐 sing-box v1.14.9） ---
 
     override fun serviceStop() {
-        stopVpnInternal()
+        val targetGen = sessionGen.incrementAndGet()
+        stopVpnInternal(targetGen)
     }
 
     override fun serviceReload() {
