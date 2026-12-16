@@ -203,10 +203,10 @@ jobs:
           cp /tmp/sing-box/libbox.aar "${GITHUB_WORKSPACE}/android/app/libs/libbox.aar"
           ls -lh "${GITHUB_WORKSPACE}/android/app/libs/libbox.aar"
 
-      - name: 配置 Gradle 8.10.2
+      - name: 配置 Gradle 9.5.0
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          gradle-version: '9.5.0'
 
       - name: 准备 Gradle Wrapper 与 Release 签名密钥
         env:
@@ -220,7 +220,7 @@ jobs:
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "${ANDROID_HOME:-$ANDROID_SDK_ROOT}" "${FLUTTER_SDK}" > android/local.properties
 
           if [ ! -f android/gradlew ]; then
-            (cd android && gradle wrapper --gradle-version 8.10.2)
+            (cd android && gradle wrapper --gradle-version 9.5.0)
           fi
           chmod +x android/gradlew
 
