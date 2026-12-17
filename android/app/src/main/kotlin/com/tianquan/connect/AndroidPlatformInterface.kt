@@ -51,6 +51,7 @@ class AndroidPlatformInterface(
 
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var activeListener: InterfaceUpdateListener? = null
+    private var monitorThread: android.os.HandlerThread? = null
 
     private val localDns = object : LocalDNSTransport {
         override fun raw(): Boolean = false
@@ -123,31 +124,54 @@ class AndroidPlatformInterface(
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+        closeDefaultInterfaceMonitor(null)
         activeListener = listener
         if (listener == null) return
 
-        // 立即上报一次当前默认出口网络
-        reportDefaultNetwork(connectivityManager.activeNetwork, listener)
+        val thread = android.os.HandlerThread("tq-net-monitor").apply { start() }
+        monitorThread = thread
+        val handler = android.os.Handler(thread.looper)
+
+        // 先在后台线程探测当前物理出口网络（严格排除 VPN 自身接口）
+        handler.post {
+            val active = connectivityManager.activeNetwork
+            if (active != null && isPhysicalNetwork(active)) {
+                reportDefaultNetwork(active, listener)
+            } else {
+                val physical = connectivityManager.allNetworks.firstOrNull { isPhysicalNetwork(it) }
+                if (physical != null) {
+                    reportDefaultNetwork(physical, listener)
+                }
+            }
+        }
 
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                activeListener?.let { reportDefaultNetwork(network, it) }
+                if (isPhysicalNetwork(network)) {
+                    activeListener?.let { reportDefaultNetwork(network, it) }
+                }
             }
 
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
-                activeListener?.let { reportDefaultNetwork(network, it) }
+                if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    activeListener?.let { reportDefaultNetwork(network, it) }
+                }
             }
 
             override fun onLost(network: Network) {
-                activeListener?.let { reportDefaultNetwork(connectivityManager.activeNetwork, it) }
+                val fallback = connectivityManager.allNetworks.firstOrNull {
+                    it != network && isPhysicalNetwork(it)
+                }
+                activeListener?.let { reportDefaultNetwork(fallback, it) }
             }
         }
         defaultNetworkCallback = callback
@@ -156,8 +180,10 @@ class AndroidPlatformInterface(
                 connectivityManager.registerBestMatchingNetworkCallback(
                     request,
                     callback,
-                    android.os.Handler(service.mainLooper),
+                    handler,
                 )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                connectivityManager.requestNetwork(request, callback, handler)
             } else {
                 connectivityManager.registerNetworkCallback(request, callback)
             }
@@ -180,6 +206,16 @@ class AndroidPlatformInterface(
             } catch (_: Exception) {
             }
         }
+        monitorThread?.quitSafely()
+        monitorThread = null
+    }
+
+    private fun isPhysicalNetwork(network: Network): Boolean {
+        val caps = connectivityManager.getNetworkCapabilities(network) ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return false
+        val ifName = connectivityManager.getLinkProperties(network)?.interfaceName ?: return false
+        return !ifName.startsWith("tun")
     }
 
     private fun reportDefaultNetwork(network: Network?, listener: InterfaceUpdateListener) {
@@ -187,16 +223,41 @@ class AndroidPlatformInterface(
             listener.updateDefaultInterface("", -1, false, false)
             return
         }
-        val linkProperties = connectivityManager.getLinkProperties(network) ?: return
-        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return
-        val ifName = linkProperties.interfaceName ?: return
-        val ifIndex = try {
-            NetworkInterface.getByName(ifName)?.index ?: -1
-        } catch (_: Exception) {
-            -1
+        for (attempt in 0 until 10) {
+            val linkProperties = connectivityManager.getLinkProperties(network)
+            val capabilities = connectivityManager.getNetworkCapabilities(network)
+            val ifName = linkProperties?.interfaceName
+            if (linkProperties == null || capabilities == null || ifName.isNullOrBlank()) {
+                try {
+                    Thread.sleep(100)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                continue
+            }
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                ifName.startsWith("tun")
+            ) {
+                return
+            }
+            val ifIndex = try {
+                NetworkInterface.getByName(ifName)?.index ?: -1
+            } catch (_: Exception) {
+                -1
+            }
+            if (ifIndex < 0) {
+                try {
+                    Thread.sleep(100)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                continue
+            }
+            val isExpensive = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            listener.updateDefaultInterface(ifName, ifIndex, isExpensive, false)
+            VpnEventBus.emitLog("默认物理出口网卡：$ifName (index=$ifIndex)")
+            return
         }
-        val isExpensive = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        listener.updateDefaultInterface(ifName, ifIndex, isExpensive, false)
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
@@ -234,9 +295,19 @@ class AndroidPlatformInterface(
                     capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
                     else -> Libbox.InterfaceTypeOther
                 }
-                addresses = SimpleStringIterator(
-                    netIf.interfaceAddresses.map { it.toCidrPrefix() },
-                )
+                val cidrAddresses = netIf.interfaceAddresses
+                    .map { it.toCidrPrefix() }
+                    .ifEmpty {
+                        linkProperties.linkAddresses.mapNotNull { la ->
+                            val rawHost = if (la.address is Inet6Address) {
+                                InetAddress.getByAddress(la.address.address).hostAddress
+                            } else {
+                                la.address.hostAddress
+                            }
+                            rawHost?.let { "$it/${la.prefixLength}" }
+                        }
+                    }
+                addresses = SimpleStringIterator(cidrAddresses)
                 var dumpFlags = 0
                 if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     dumpFlags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING

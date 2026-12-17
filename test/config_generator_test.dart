@@ -129,6 +129,10 @@ void main() {
       final inbounds = (generated.configMap['inbounds'] as List<dynamic>)
           .cast<Map<String, dynamic>>();
       final tun = inbounds.first;
+      expect(tun['stack'], 'gvisor');
+      final addresses = (tun['address'] as List<dynamic>).cast<String>();
+      expect(addresses, contains('172.19.0.1/30'));
+      expect(addresses, contains('fdfe:dcba:9876::1/126'));
       final excluded = (tun['exclude_package'] as List<dynamic>).cast<String>();
       expect(excluded, contains('com.tianquan.connect'));
       expect(excluded, contains('com.tencent.mm'));

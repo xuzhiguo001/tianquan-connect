@@ -198,11 +198,14 @@ class ConfigGenerator {
           <String, dynamic>{
             'type': 'tun',
             'tag': 'tun-in',
-            'address': <String>['172.19.0.1/30'],
+            // 双栈虚拟网段，完整接管 4G+/5G 运营商 IPv4/IPv6 流量
+            'address': <String>['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
             'mtu': safeMtu,
             'auto_route': true,
             'strict_route': true,
-            'stack': 'system',
+            // 非 Root Android VpnService 必须使用用户态 gvisor 协议栈，
+            // 避免 system 协议栈与 exclude_package / Android netd 路由策略冲突导致 TCP 黑洞
+            'stack': 'gvisor',
             'exclude_package': excluded,
           },
         ];
